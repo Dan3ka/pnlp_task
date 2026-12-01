@@ -1,3 +1,24 @@
+"""
+PNPL 2026, Broad track: классический бейзлайн (без нейросетей).
+
+Идея (стандартный приём в декодировании МЭГ, ср. King & Dehaene 2014,
+Gwilliams et al. 2022 — линейные модели на усреднённых по времени сигналах):
+
+  окно МЭГ (306 каналов x 250 отсчётов, 1 с от начала слова)
+    -> нормализация каждого субъекта по его собственной статистике
+    -> усреднение по коротким временным бинам (306 x N_BINS признаков)
+    -> StandardScaler -> PCA -> логистическая регрессия (class_weight="balanced")
+    -> вероятности по 50 словам -> BAcc@10
+
+Метаданные тайминга (onset_s, word_onsets_s, shuffle_seed) НЕ используются:
+модель видит только сигнал мозга.
+
+Запуск:
+  python baseline.py --synthetic                 # проверка без скачивания данных
+  python baseline.py --subjects 1-8              # обучение + оценка на test-сплите
+  python baseline.py --subjects 1-8 --submit     # + предсказания holdout -> CSV для Kaggle
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -13,9 +34,12 @@ from sklearn.preprocessing import StandardScaler
 
 N_CLASSES = 50
 N_CHANNELS = 306
-N_TIMES = 250 
+N_TIMES = 250  # 1 с при 250 Гц
 
 
+# ----------------------------------------------------------------------------
+# Признаки и метрика
+# ----------------------------------------------------------------------------
 
 def bin_features(x: np.ndarray, n_bins: int) -> np.ndarray:
     """(B, 306, 250) -> (B, 306 * n_bins): среднее сигнала в каждом временном бине."""
@@ -49,6 +73,9 @@ def make_model(n_components: int, C: float):
     )
 
 
+# ----------------------------------------------------------------------------
+# Реальные данные (pnpl)
+# ----------------------------------------------------------------------------
 
 def normalize_word(w) -> str:
     return str(w).strip().lower().replace("’", "'")
@@ -76,6 +103,38 @@ def normalize_binned(raw_bins: np.ndarray, mu: np.ndarray, sd: np.ndarray, n_bin
     return f.reshape(-1, N_CHANNELS * n_bins).astype(np.float32)
 
 
+SESSION_OF = {"validation": "11", "test": "12"}
+HF_REPO = "pnpl/LibriBrain2"
+
+
+def ensure_competition_file(subject: int, partition: str, data_root: Path) -> None:
+    """У субъектов 13–32 организаторы выложили только часть записи:
+      13–22: ..._desc-firsthalf_meg.h5    (первая половина сессии, ~20 мин всего)
+      23–32: ..._desc-firstquarter_meg.h5 (первая четверть, ~10 мин всего)
+    Файлы лежат в Sherlock1/derivatives/serialised_competition/, а pnpl ищет
+    их в derivatives/serialised/ без приписки desc-... . Скачиваем нужный файл
+    и кладём ссылку туда, где его ищет библиотека."""
+    import os
+    from huggingface_hub import hf_hub_download
+
+    ses = SESSION_OF[partition]
+    stem = f"sub-{subject}_ses-{ses}_task-Sherlock1_run-1_proc-bads+headpos+sss+notch+bp+ds"
+    expected = data_root / "Sherlock1" / "derivatives" / "serialised" / f"{stem}_meg.h5"
+    if expected.exists():
+        return
+    for desc in ("firsthalf", "firstquarter"):
+        rel = f"Sherlock1/derivatives/serialised_competition/{stem}_desc-{desc}_meg.h5"
+        try:
+            local = Path(hf_hub_download(HF_REPO, rel, repo_type="dataset", local_dir=str(data_root)))
+        except Exception:
+            continue
+        expected.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(local.resolve(), expected)
+        print(f"  subj {subject:2d} {partition}: файл {desc}")
+        return
+    # ни одного варианта нет — pnpl сам сообщит, и субъект будет пропущен
+
+
 def load_subject_features(subject: int, partition: str, args, vocab_to_id):
     """Признаки и метки одного субъекта.
 
@@ -85,16 +144,23 @@ def load_subject_features(subject: int, partition: str, args, vocab_to_id):
     from torch.utils.data import DataLoader, Subset
     from pnpl.datasets import LibriBrain100Word
 
+    data_root = args.data_dir / "LibriBrain100"
+    if subject >= 13:
+        ensure_competition_file(subject, partition, data_root)
     base = LibriBrain100Word(
-        data_path=str(args.data_dir / "LibriBrain100"),
+        data_path=str(data_root),
         partition=partition, subjects=subject,
         corpus="sherlock",  # broad-субъекты 1–32 слушали только Sherlock
         tmin=0.0, tmax=1.0, standardize=False, preload_files=False,
     )
+    # Длина записи в отсчётах: у firsthalf/firstquarter-файлов слова из второй половины
+    # сессии выходят за конец записи, такие окна отбрасываем.
+    n_times = {rk: base.get_h5_dataset(rk).shape[1] for rk in base.run_keys}
     keep, labels = [], []
-    for i, s in enumerate(base.samples):  # s[5] — строка слова
+    for i, s in enumerate(base.samples):  # s[5] — строка слова, s[4] — onset (только для нарезки окна)
         vid = vocab_to_id.get(normalize_word(s[5]))
-        if vid is not None:
+        start = max(0, int(float(s[4]) * base.sfreq))
+        if vid is not None and start + base.points_per_sample <= n_times[tuple(s[:4])]:
             keep.append(i)
             labels.append(vid)
     if not keep:
@@ -168,6 +234,9 @@ def predict_holdout(clf, args) -> Path:
     return write_kaggle_csv(full_proba(clf, X), holdout, args.out_dir / "submission_broad.csv")
 
 
+# ----------------------------------------------------------------------------
+# Синтетические данные: проверить, что всё установлено и код работает
+# ----------------------------------------------------------------------------
 
 def synthetic_data(n: int, rng: np.random.Generator, templates: np.ndarray):
     """Шум + слабый «вызванный ответ», свой для каждого слова."""
@@ -177,6 +246,7 @@ def synthetic_data(n: int, rng: np.random.Generator, templates: np.ndarray):
     return x, y
 
 
+# ----------------------------------------------------------------------------
 
 def parse_subjects(s: str) -> list[int]:
     out = []

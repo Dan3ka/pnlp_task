@@ -20,10 +20,6 @@ CACHE_BINS = 50  # 250 отсчётов / 50 = по 5 отсчётов (20 мс)
 ALLOWED_BINS = (1, 2, 5, 10, 25, 50)
 
 
-# ----------------------------------------------------------------------------
-# Кэш
-# ----------------------------------------------------------------------------
-
 def cache_path(args, name: str) -> Path:
     return args.cache_dir / f"{name}.npz"
 
@@ -52,6 +48,9 @@ def build_cache(args):
                  subject=np.concatenate(ss))
         print(f"Сохранено: {cache_path(args, split)}")
 
+    if cache_path(args, "holdout").exists():
+        print("Holdout уже в кэше, пропускаю")
+        return
     X, holdout = B.holdout_features(load_args)
     np.savez(cache_path(args, "holdout"), X=X.astype(np.float16), indices=holdout.indices)
     print(f"Сохранено: {cache_path(args, 'holdout')}")
@@ -73,9 +72,6 @@ def coarsen(X16: np.ndarray, bins: int) -> np.ndarray:
     return X.reshape(n, B.N_CHANNELS * bins)
 
 
-# ----------------------------------------------------------------------------
-# Модели
-# ----------------------------------------------------------------------------
 
 def make_model(kind: str, pca: int, C: float):
     steps = [StandardScaler()]
@@ -152,7 +148,6 @@ def submit(args):
     print("Сабмит:", B.write_kaggle_csv(probs, holdout, args.out_dir / name))
 
 
-# ----------------------------------------------------------------------------
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -162,7 +157,6 @@ def main():
     p.add_argument("--cache-dir", type=Path, default=Path("cache"))
     p.add_argument("--out-dir", type=Path, default=Path("results"))
     p.add_argument("--workers", type=int, default=0)
-    # для run — списки, для submit — одно значение
     p.add_argument("--bins", type=int, nargs="+", default=[5, 10, 25])
     p.add_argument("--models", nargs="+", default=["logreg", "lda"])
     p.add_argument("--pca", type=int, nargs="+", default=[128, 256, 512])
