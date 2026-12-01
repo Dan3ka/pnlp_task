@@ -1,0 +1,24 @@
+{
+  "mode": "real",
+  "subjects": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8
+  ],
+  "bins": 10,
+  "pca": 256,
+  "C": 0.01,
+  "n_train": 10464,
+  "n_test": 10912,
+  "test_bacc10": 0.2506442190956258,
+  "test_bacc1": 0.026151449905559034,
+  "chance_bacc10": 0.2,
+  "chance_bacc1": 0.02,
+  "submission": "results/submission_broad.csv",
+  "minutes": 17.4
+}

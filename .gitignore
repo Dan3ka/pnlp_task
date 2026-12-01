@@ -1,0 +1,9 @@
+data/
+cache/
+results/submission*.csv
+__pycache__/
+.venv/
+*.npz
+*.h5
+.ipynb_checkpoints/
+.DS_Store
